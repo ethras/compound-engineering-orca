@@ -15,7 +15,7 @@ const SEAMS = [
   ...["workspace-history", "workspace-filter", "transcript-path"].map((id) => ({
     file: "skills/ce-retro/scripts/antigravity.py", id,
   })),
-  { file: "skills/ce-simplify-code/SKILL.md", id: "fork" },
+  { file: "skills/ce-simplify-code/SKILL.md", id: "placement", singleLine: true },
   { file: "skills/ce-compound/references/research.md", id: "placement" },
   { file: "skills/ce-code-review/references/dispatch-reviewers.md", id: "t3" },
   { file: "skills/ce-doc-review/references/dispatch.md", id: "t3" },
@@ -62,16 +62,22 @@ function upstreamContent(file: string): string {
   return result.stdout
 }
 
-function markers(id: string) {
+type Seam = { id: string; singleLine?: boolean }
+
+function markers({ id, singleLine }: Seam) {
+  if (singleLine) {
+    const marker = `ce-fork-hook:line ${id}`
+    return { start: marker, end: marker }
+  }
   return { start: `ce-fork-hook:start ${id}`, end: `ce-fork-hook:end ${id}` }
 }
 
-function stripSeam(content: string, id: string): string {
+function stripSeam(content: string, seam: Seam): string {
   const lines = content.split("\n")
-  const { start, end } = markers(id)
+  const { start, end } = markers(seam)
   const first = lines.findIndex((line) => line.includes(start))
   const last = lines.findIndex((line) => line.includes(end))
-  if (first < 0 || last < first) throw new Error(`seam ${id} markers not found in order`)
+  if (first < 0 || last < first) throw new Error(`seam ${seam.id} markers not found in order`)
   const removeTo = lines[last + 1] === "" ? last + 2 : last + 1
   return [...lines.slice(0, first), ...lines.slice(removeTo)].join("\n")
 }
@@ -92,14 +98,16 @@ describe("fork seams", () => {
     test(`${seam.file} carries exactly one ${seam.id} seam and upstream text around it`, () => {
       requireBaseline()
       const content = readFileSync(path.join(REPO_ROOT, seam.file), "utf8")
-      const { start, end } = markers(seam.id)
+      const { start, end } = markers(seam)
       expect(content.split(start).length).toBe(2)
       expect(content.split(end).length).toBe(2)
       const siblings = SEAMS.filter(({ file }) => file === seam.file)
-      expect(siblings.reduce((text, { id }) => stripSeam(text, id), content)).toBe(upstreamContent(seam.file))
+      expect(siblings.reduce((text, sibling) => stripSeam(text, sibling), content)).toBe(upstreamContent(seam.file))
       if (seam.file.endsWith(".py")) return
 
-      const block = content.slice(content.indexOf(start), content.indexOf(end))
+      const block = start === end
+        ? content.split("\n").find((line) => line.includes(start))!
+        : content.slice(content.indexOf(start), content.indexOf(end))
       const skillDir = path.join(REPO_ROOT, ...seam.file.split("/").slice(0, 2))
       const targets = [...block.matchAll(/`((?:references\/[^`]+\.md|scripts\/[^`]+\.py))`/g)].map((match) => match[1])
       expect(targets.length).toBeGreaterThan(0)
@@ -111,7 +119,7 @@ describe("fork seams", () => {
     const listed = new Set(SEAMS.map((seam) => `${seam.file}:${seam.id}`))
     for (const file of listFiles(SKILLS_ROOT)) {
       const content = readFileSync(file, "utf8")
-      for (const match of content.matchAll(/ce-fork-hook:start (\S+)/g)) {
+      for (const match of content.matchAll(/ce-fork-hook:(?:start|line) (\S+)/g)) {
         expect(listed).toContain(`${path.relative(REPO_ROOT, file).split(path.sep).join("/")}:${match[1]}`)
       }
     }

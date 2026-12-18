@@ -105,7 +105,7 @@ Upstream owns `skills/`. This fork differs from it only by:
 
 - marked seams in `skills/ce-retro/scripts/antigravity.py` and `retro-state.py` for workspace history, project boundaries, transcript paths, and duplicate profiles;
 
-- marked seams (`<!-- ce-fork-hook:start <id> -->` … `<!-- ce-fork-hook:end <id> -->`) in `skills/ce-simplify-code/SKILL.md`, `skills/ce-compound/references/research.md`, `skills/ce-code-review/references/dispatch-reviewers.md`, `skills/ce-doc-review/references/dispatch.md` and `skills/ce-work/references/execution-engines.md`;
+- a single-line seam (`<!-- ce-fork-hook:line placement -->`) in `skills/ce-simplify-code/SKILL.md` to fit the Codex prompt budget, and paired seams (`<!-- ce-fork-hook:start <id> -->` … `<!-- ce-fork-hook:end <id> -->`) in `skills/ce-compound/references/research.md`, `skills/ce-code-review/references/dispatch-reviewers.md`, `skills/ce-doc-review/references/dispatch.md` and `skills/ce-work/references/execution-engines.md`;
 - the fork-only files `references/placement.md` (in `ce-simplify-code` and `ce-compound`) and `references/t3-subagents.md` (in `ce-code-review`, `ce-doc-review`, `ce-simplify-code` and `ce-work`). `skills/ce-code-review/references/t3-subagents.md` is the canonical copy; edit it and copy it to the others.
 
 `tests/fork-seams.test.ts` enforces this. A new fork change under `skills/` needs a new seam and a matching entry in that test.
