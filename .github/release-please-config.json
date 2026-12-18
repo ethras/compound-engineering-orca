@@ -93,11 +93,16 @@
         },
         {
           "type": "json",
+          "path": ".antigravity-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
           "path": "plugin.json",
           "jsonpath": "$.version"
         }
       ],
-      "release-as": "3.38.3-t3.1"
+      "release-as": "3.41.0-t3.1"
     },
     ".claude-plugin": {
       "release-type": "simple",

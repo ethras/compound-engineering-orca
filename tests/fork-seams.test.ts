@@ -5,15 +5,15 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test"
 
 setDefaultTimeout(20_000)
 
-const UPSTREAM_BASELINE = "ee3695a24ae1ccb205e4334b79799cb25c060247"
+const UPSTREAM_BASELINE = "2797c4f322fdd0a11a7f3b1087599fa84442f084"
 
 const REPO_ROOT = path.join(import.meta.dir, "..")
 const SKILLS_ROOT = path.join(REPO_ROOT, "skills")
 
 const SEAMS = [
-  { file: "skills/ce-retro/references/sessions-and-window.md", id: "antigravity" },
-  ...["antigravity-reader", "antigravity-discovery", "antigravity-extract"].map((id) => ({
-    file: "skills/ce-retro/scripts/retro-state.py", id,
+  { file: "skills/ce-retro/scripts/retro-state.py", id: "antigravity-copies" },
+  ...["workspace-history", "workspace-filter", "transcript-path"].map((id) => ({
+    file: "skills/ce-retro/scripts/antigravity.py", id,
   })),
   { file: "skills/ce-simplify-code/SKILL.md", id: "fork" },
   { file: "skills/ce-compound/references/research.md", id: "placement" },
@@ -29,7 +29,6 @@ const T3_COPIES = [
   "skills/ce-work/references/t3-subagents.md",
 ]
 const FORK_ONLY_FILES = [
-  "skills/ce-retro/scripts/antigravity.py",
   T3_CANONICAL,
   ...T3_COPIES,
   "skills/ce-simplify-code/references/placement.md",

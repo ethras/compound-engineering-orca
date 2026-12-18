@@ -1,179 +1,300 @@
-"""Read Antigravity's local workspace index and exported JSONL transcripts."""
+#!/usr/bin/env python3
+"""Find and condense Antigravity conversations for ce-retro.
+
+An Antigravity store is <gemini dir>/<app data dir>/, by default
+~/.gemini/antigravity-cli/. A host app that runs Antigravity may pass its own
+--gemini-dir and --app-data-dir. A store holds:
+  conversation_summaries.db   one row per conversation: workspace_uris,
+                              step_count, last_modified_time, parent_conversation_id
+  brain/<id>/.system_generated/logs/transcript_full.jsonl
+                              one JSON step per line: type, status, content,
+                              tool_calls, error. A failed shell command is
+                              not an error step: its result's content says
+                              "Command exited with code N."
+
+  sessions --days N --root DIR [--root DIR]... STORE [STORE]...
+      One JSON row per conversation whose workspace is a root or inside one,
+      in the shape of extract-metadata.py rows, then a _meta line.
+  skeleton --output PATH < transcript_full.jsonl
+  errors   --output PATH < transcript_full.jsonl
+      Condensed text to PATH; stdout gets one _meta JSON line.
+"""
+import argparse
+import io
 import json
 import os
+import re
 import sqlite3
-import time
-from contextlib import closing
-from datetime import datetime, timezone
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
-
-def workspace_path(value):
-    if not isinstance(value, str) or not value:
-        return None
-    if value.startswith("file:"):
-        try:
-            uri = urlsplit(value)
-        except ValueError:
-            return None
-        if uri.netloc not in ("", "localhost"):
-            return None
-        value = url2pathname(uri.path)
-    return os.path.realpath(value) if os.path.isabs(value) and "\x00" not in value else None
+TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
+EXIT = re.compile(r"Command exited with code (\d+)")
+STAMP = re.compile(r"^(Created|Completed) At:")
+USER_CAP, TEXT_CAP, ARG_CAP, ERROR_CAP = 1500, 300, 120, 200
 
 
-def workspaces(store, candidates, warnings):
-    """Only consult CLI history for sessions the summary index could not place."""
-    by_id, parents = {}, {}
-    db = store / "conversation_summaries.db"
-    if db.is_file():
-        try:
-            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-                for sid, uris, parent in conn.execute(
-                    "SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries"
-                ):
-                    if sid in candidates:
-                        parents[sid] = parent
-                        if uris:
-                            try:
-                                values = json.loads(uris)
-                            except ValueError:
-                                continue
-                            if isinstance(values, list) and values:
-                                by_id[sid] = values
-        except sqlite3.Error as exc:
-            warnings.append(f"Antigravity: could not read {db.name} in {store.name}: {exc}")
-    missing = candidates - by_id.keys()
-    history = store / "history.jsonl"
-    if missing and history.is_file():
-        with history.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict):
-                    sid, cwd = event.get("conversationId"), event.get("workspace")
-                    if isinstance(sid, str) and sid in missing and isinstance(cwd, str) and cwd:
-                        by_id.setdefault(sid, set()).add(cwd)
-    return by_id, parents
-
-
-def discover(roots, days, warnings, files, totals):
-    cutoff = time.time() - days * 86400
-    rows = {}
-    home = Path.home()
-    profiles = [(home / ".gemini" / name, None)
-                for name in ("antigravity-cli", "antigravity", "antigravity-ide")]
-    t3 = home / ".t3" / "userdata"
-    attachments = os.path.realpath(t3 / "attachments")
-    profiles.extend((store, attachments)
-                    for store in (t3 / "providers" / "antigravity").glob("*/antigravity-acp"))
-    for store, attachment_dir in profiles:
-        if not store.is_dir():
-            continue
-        name = str(store.relative_to(home))
-        candidates = {}
-        try:
-            binary_only = {f.stem for f in (store / "conversations").glob("*")
-                           if f.suffix in (".db", ".pb") and f.stat().st_mtime >= cutoff}
-            for logs in (store / "brain").glob("*/.system_generated/logs"):
-                for filename in ("transcript.jsonl", "transcript_full.jsonl"):
-                    file = logs / filename
-                    if file.is_file() and file.resolve() == store.resolve() / file.relative_to(store):
-                        stat = file.stat()
-                        if stat.st_mtime >= cutoff and stat.st_size:
-                            candidates[logs.parents[1].name] = (file, stat)
-                            break
-            files.extend(str(file) for file, _ in candidates.values())
-            totals["files_processed"] += len(candidates)
-            binary_only.difference_update(candidates)
-            by_id, parents = workspaces(store, candidates.keys() | binary_only, warnings)
-        except OSError as exc:
-            warnings.append(f"Antigravity: could not read {name}: {exc}")
-            continue
-        unknown = len(candidates.keys() - by_id.keys())
-        totals["files_without_metadata"] += unknown
-        if unknown:
-            warnings.append(f"Antigravity: {unknown} recent transcript(s) in {name} have no recorded workspace")
-        unavailable = 0
-        for sid, values in by_id.items():
-            paths = [workspace_path(v) for v in values]
-            if attachment_dir is not None:
-                # T3 mounts this directory for attachments alongside the actual workspace.
-                paths = [p for p in paths if p != attachment_dir]
-            if not paths or not all(p and any(Path(p).is_relative_to(root) for root in roots) for p in paths):
-                totals["filtered_by_cwd"] += int(sid in candidates)
-                continue
-            if sid not in candidates:
-                unavailable += 1
-                continue
-            file, stat = candidates[sid]
-            last = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
-            if sid not in rows or last > rows[sid]["last_ts"]:
-                rows[sid] = dict(session=sid, platform="antigravity", file=str(file), cwd=paths[0],
-                                 size=stat.st_size, last_ts=last, parent_session=parents.get(sid))
-        if unavailable:
-            warnings.append(f"Antigravity: {unavailable} session(s) in {name} match this repo but have no recent JSONL transcript")
-        unknown_binary = len(binary_only - by_id.keys())
-        if unknown_binary:
-            warnings.append(f"Antigravity: {unknown_binary} recent binary session(s) in {name} have no recorded workspace")
-    for row in rows.values():
-        if row["parent_session"] not in rows:
-            del row["parent_session"]
-    return list(rows.values())
-
-
-def is_transcript(source):
-    path = Path(source)
-    return (path.name in ("transcript.jsonl", "transcript_full.jsonl")
-            and len(path.parts) >= 5 and path.parts[-5] == "brain"
-            and path.parts[-3:-1] == (".system_generated", "logs"))
-
-
-def extract(script, source, dest):
-    """Read only a selected transcript. Never include model thinking or full tool output."""
-    source = Path(source)
-    sid = source.parents[2].name
-    # All sessions use the same transcript basename, including siblings.
-    dest = Path(dest).with_name(sid + "." + Path(dest).name)
-    errors_only = script == "extract-errors.py"
-    stats = {"user": 0, "assistant": 0, "tool": 0}
+def workspace_paths(raw):
     try:
-        with source.open(encoding="utf-8", errors="replace") as stream, dest.open("w", encoding="utf-8") as out:
-            for line in stream:
-                try:
-                    step = json.loads(line)
-                except ValueError:
-                    stats["warning"] = "invalid JSONL step"
-                    continue
-                if not isinstance(step, dict):
-                    continue
-                kind, status = step.get("type"), step.get("status")
-                content = step.get("content")
-                content = content if isinstance(content, str) else ""
-                stamp = step.get("created_at", "")
-                if errors_only:
-                    if status in ("ERROR", "FAILED") or kind == "ERROR_MESSAGE":
-                        print(f"[{stamp}] [error] {kind}: {content[:400]}", file=out)
-                elif kind in ("USER_INPUT", "PLANNER_RESPONSE"):
-                    role = "user" if kind == "USER_INPUT" else "assistant"
-                    if content:
-                        print(f"[{stamp}] [{role}] {content[:800]}", file=out)
-                        stats[role] += 1
-                    calls = step.get("tool_calls", [])
-                    if not isinstance(calls, list):
-                        stats["warning"] = "unrecognized tool calls"
+        uris = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    out = []
+    for uri in uris if isinstance(uris, list) else []:
+        if isinstance(uri, str):
+            out.append(os.path.normpath(file_uri_path(uri) if uri.startswith("file://") else uri))
+    return out
+
+
+def file_uri_path(uri):
+    parsed = urlparse(uri)
+    if os.name != "nt":
+        return unquote(parsed.path)
+    # url2pathname turns /C:/x into C:\x and //server/share into a UNC path.
+    host = parsed.netloc if parsed.netloc not in ("", "localhost") else ""
+    return url2pathname(f"//{host}{parsed.path}" if host else parsed.path)
+
+
+def inside(path, roots):
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def parse_time(value):
+    try:
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+# ce-fork-hook:start workspace-history
+def scoped_rows(store, rows, roots, warnings):
+    """Recover missing CLI workspace metadata and exclude mixed-project transcripts."""
+    missing = {r["conversation_id"] for r in rows if r["workspace_uris"] in (None, "", "[]")}
+    history = Path(store) / "history.jsonl"
+    by_id = {}
+    if missing and history.is_file():
+        try:
+            with history.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
                         continue
-                    for call in calls:
-                        if isinstance(call, dict) and isinstance(call.get("name"), str):
-                            args = call.get("args")
-                            detail = args.get("toolSummary", "") if isinstance(args, dict) else ""
-                            print(f"[{stamp}] [tool] {call['name']} {str(detail)[:200]}", file=out)
-                            stats["tool"] += 1
-        stats["bytes"] = dest.stat().st_size
-        return True, stats
-    except OSError:
-        return False, {}
+                    if not isinstance(event, dict):
+                        continue
+                    cid, cwd = event.get("conversationId"), event.get("workspace")
+                    if isinstance(cid, str) and cid in missing and isinstance(cwd, str) and cwd:
+                        by_id.setdefault(cid, set()).add(cwd)
+        except OSError as exc:
+            warnings.append(f"{store}: could not read workspace history ({exc})")
+            by_id.clear()
+
+    t3 = Path.home() / ".t3" / "userdata"
+    profiles = t3 / "providers" / "antigravity"
+    attachments = (t3 / "attachments").resolve() if Path(store).parent.parent == profiles.resolve() else None
+    for row in map(dict, rows):
+        try:
+            raw = json.loads(row["workspace_uris"] or "[]") or sorted(by_id.get(row["conversation_id"], ()))
+            if not isinstance(raw, list) or not all(isinstance(uri, str) for uri in raw):
+                continue
+            if any(uri.startswith("file://") and urlparse(uri).netloc not in ("", "localhost") for uri in raw):
+                continue
+            workspaces = workspace_paths(json.dumps(raw))
+            if attachments:
+                workspaces = [p for p in workspaces if Path(p).resolve() != attachments]
+            if workspaces and all(os.path.isabs(p) and inside(os.path.realpath(p), roots) for p in workspaces):
+                row["workspace_uris"] = json.dumps(workspaces)
+                yield row
+        except (OSError, RuntimeError, ValueError, TypeError):
+            warnings.append(f"{store}: skipped unreadable workspace")
+
+
+# ce-fork-hook:end workspace-history
+def cmd_sessions(args):
+    roots = [os.path.normpath(os.path.realpath(r)) for r in args.root]
+    since = datetime.now(timezone.utc) - timedelta(days=args.days)
+    meta = {"_meta": True, "stores": 0, "conversations": 0, "warnings": []}
+    for store in args.store:
+        db = os.path.join(store, "conversation_summaries.db")
+        if not os.path.isfile(db):
+            meta["warnings"].append(f"{store}: no conversation_summaries.db")
+            continue
+        try:
+            con = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            cursor = con.execute("select * from conversation_summaries")
+            columns = {c[0] for c in cursor.description}
+            rows = cursor.fetchall()
+            con.close()
+        except sqlite3.Error as e:
+            meta["warnings"].append(f"{store}: summaries unreadable ({e}); read the store directly")
+            continue
+        if not {"workspace_uris", "conversation_id"} <= columns:
+            meta["warnings"].append(f"{store}: summaries lack workspace_uris; read the store directly")
+            continue
+        meta["stores"] += 1
+        # ce-fork-hook:start workspace-filter
+        rows = scoped_rows(store, rows, roots, meta["warnings"])
+        # ce-fork-hook:end workspace-filter
+        for row in map(dict, rows):
+            meta["conversations"] += 1
+            last = parse_time(row.get("last_modified_time"))
+            paths = [p for p in workspace_paths(row["workspace_uris"]) if inside(os.path.realpath(p), roots)]
+            if not paths or (last and last < since):
+                continue
+            cid = row["conversation_id"]
+            if not isinstance(cid, str) or cid in ("", ".", "..") or "/" in cid or "\\" in cid:
+                meta["warnings"].append(f"{store}: skipped a conversation id that is not a plain name: {cid!r}")
+                continue
+            logs = os.path.join(store, "brain", cid, ".system_generated", "logs")
+            file = next((os.path.join(logs, n) for n in TRANSCRIPTS if os.path.isfile(os.path.join(logs, n))), None)
+            # ce-fork-hook:start transcript-path
+            if file and os.path.realpath(file) != os.path.join(os.path.realpath(store), os.path.relpath(file, store)):
+                meta["warnings"].append(f"{store}: skipped linked transcript {cid}")
+                continue
+            # ce-fork-hook:end transcript-path
+            if not last:
+                if not file:
+                    meta["warnings"].append(f"{store}: skipped conversation {cid}: no readable date and no transcript file")
+                    continue
+                last = datetime.fromtimestamp(os.path.getmtime(file), timezone.utc)
+                if last < since:
+                    continue
+            out = {"platform": "antigravity", "session": cid, "cwd": paths[0], "store": store,
+                   "steps": row.get("step_count"), "title": row.get("title") or None, "last_ts": last.isoformat()}
+            if file:
+                out["file"], out["size"] = file, os.path.getsize(file)
+            else:
+                meta["warnings"].append(f"{store}: conversation {cid} has no transcript file; read its conversations/{cid}.db directly")
+            if row.get("parent_conversation_id"):
+                out["parent_session"] = row["parent_conversation_id"]
+            print(json.dumps({k: v for k, v in out.items() if v is not None}))
+    print(json.dumps(meta))
+
+
+def first_line(text):
+    return next((line for line in str(text).splitlines() if line.strip() and not STAMP.match(line)), "")
+
+
+def failure(step):
+    if step.get("error") or step.get("status") in ("ERROR", "INVALID"):
+        return first_line(step.get("error") or step.get("content") or "")
+    if step.get("type") != "GENERIC":
+        return None
+    m = EXIT.search(step.get("content") or "")
+    if m and m.group(1) != "0":
+        return f"exit {m.group(1)}: {first_line(step['content'][m.end():].partition('Command output:')[2])}"
+    return None
+
+
+def clip(text, cap):
+    text = " ".join(str(text).split())
+    return text if len(text) <= cap else text[:cap] + " ..."
+
+
+def user_text(content):
+    m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content or "", re.S)
+    text = (m.group(1) if m else content or "").strip()
+    if len(text) <= USER_CAP:
+        return text
+    return text[: USER_CAP // 3] + "\n  [...]\n" + text[-(USER_CAP * 2 // 3):]
+
+
+def arg_summary(args):
+    if not isinstance(args, dict):
+        return clip(args, ARG_CAP) if args else ""
+    for key in ("CommandLine", "Path", "toolSummary"):
+        if isinstance(args.get(key), str):
+            return clip(args[key], ARG_CAP)
+    first = next((v for v in args.values() if isinstance(v, str)), "")
+    return clip(first, ARG_CAP)
+
+
+def read_steps(stats):
+    for line in io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"):
+        stats["lines"] += 1
+        try:
+            step = json.loads(line)
+        except json.JSONDecodeError:
+            stats["parse_errors"] += 1
+            continue
+        if isinstance(step, dict):
+            yield step
+
+
+def skeleton(stats, write):
+    tools = []
+
+    def flush():
+        i = 0
+        while i < len(tools):
+            name, j = tools[i][0], i
+            while j < len(tools) and tools[j][0] == name:
+                j += 1
+            shown = [a for _, a in tools[i:j] if a][:5]
+            more = f" (+{j - i - len(shown)})" if j - i > len(shown) else ""
+            count = f"{j - i}x " if j - i > 1 else ""
+            write(f"[tools] {count}{name}" + (": " + " | ".join(shown) if shown else "") + more)
+            i = j
+        tools.clear()
+
+    for step in read_steps(stats):
+        kind = step.get("type")
+        if kind == "USER_INPUT":
+            flush()
+            stats["user"] += 1
+            write(f"\n[user step {step.get('step_index')} {step.get('created_at', '')}]\n{user_text(step.get('content'))}")
+        for call in step.get("tool_calls") or []:
+            if isinstance(call, dict):
+                stats["tool"] += 1
+                tools.append((call.get("name", "?"), arg_summary(call.get("args"))))
+        if kind == "PLANNER_RESPONSE" and step.get("content"):
+            flush()
+            stats["assistant"] += 1
+            write(f"[assistant] {clip(step['content'], TEXT_CAP)}")
+        failed = failure(step)
+        if failed is not None:
+            flush()
+            write(f"[failed step {step.get('step_index')}] {clip(failed, ERROR_CAP)}")
+    flush()
+    if stats["lines"] >= 200 and (stats["tool"] == 0 or stats["user"] == 0):
+        stats["warning"] = "no tool calls or user turns recognized in a long session; the format may have changed, so read the raw file"
+
+
+def errors(stats, write):
+    for step in read_steps(stats):
+        failed = failure(step)
+        if failed is not None:
+            stats["errors_found"] += 1
+            write(f"[step {step.get('step_index')} {step.get('created_at', '')}] {clip(failed, ERROR_CAP)}")
+
+
+def cmd_extract(args):
+    stats = {"lines": 0, "parse_errors": 0, **dict.fromkeys(args.counters, 0)}
+    with open(args.output, "w", encoding="utf-8") as f:
+        args.extract(stats, lambda s: f.write(s + "\n"))
+    print(json.dumps({"_meta": True, "wrote": args.output, "bytes": os.path.getsize(args.output), **stats}))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("sessions")
+    s.add_argument("--days", type=int, required=True)
+    s.add_argument("--root", action="append", required=True)
+    s.add_argument("store", nargs="+")
+    s.set_defaults(func=cmd_sessions)
+    for name, extract, counters in (("skeleton", skeleton, ("user", "assistant", "tool")), ("errors", errors, ("errors_found",))):
+        e = sub.add_parser(name)
+        e.add_argument("--output", required=True)
+        e.set_defaults(func=cmd_extract, extract=extract, counters=counters)
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
